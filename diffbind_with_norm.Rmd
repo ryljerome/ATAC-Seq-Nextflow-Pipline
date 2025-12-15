@@ -1,0 +1,485 @@
+---
+title: "final-project"
+output: html_document
+date: "2025-11-07"
+---
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE)
+```
+
+### Intro
+Chromatin modifications are crucial in development as they control dendritic cell (DC) progenitors and the cells they differentiate into. The three main subsets of DCs include cDC1, cDC2, and pDCs, and are important to the body's immune response and monitor potential tumor cells to catch them before they become cancerous. Initially, DCs develop from hematopoietic progenitors and undergo various transitions during speciation. Transcription factors and enhancers play a prominent role during this process, though there is a lack of identified chromatin modifiers. The detection of changes in (reversible) histone acetylation patterns throughout these transitions makes its regulators, histone acetyltransferases and histone deacetylases (HDACs), a topic of interest to study DC development. The data analyzed in this workflow comes from the knockdown of histone deacetylase 1 and 2 in hematopoietic progenitors and CD11c-expressing cells to investigate the contribution of these enzymes to DC development and function. The authors of the experiement and referenced paper "The histone deacetylase HDAC1 controls dendritic cell development and anti-tumor immunity" (2024) deposited their data within a GEO DataSet, which can be found with accession number GSE266584. 
+
+### Methods
+
+Of the chosen dataset, an SRR accession list was obtained and each of the raw read files were downloaded using a bash script utilizing sratoolkit. Once downloaded, a sample sheet needs to be created like the SraRunTable.csv containing the run ID, genotype, condition, and location of the fastq read file. The Nextflow pipeline can then be ran. The steps within Nextflow consist of QC of the raw reads using FastQCv0.12.1 (1), trimming Nextera adapters off the raw reads with Trimmomatic v0.40 (2), at default parameters. The trimmed reads were aligned to the indexed reference genome using Bowtie2v2.5.4 (3) at default parameters. Resulting BAM files get sorted and indexed then the mitchondrial DNA is removed all using Samtools v1.22.1 (4) at default parameters. The blacklisted regions were also removed with Bedtools v2.31.1 (5) with default parameters. Before moving on, the filtered bam files and sorted and indexed once more. Additional QC takes place during these processes, including analysis of the logs from trim, and flagstat from Samtools, and results were compiled into one report using MultiQC v1.31(6). With the final BAM files, macs3v3.0.3 (7) is used for peak calling with the tags --nomodel, --extsize 147, and --keep-dup auto, and bigwigs are created for later analysis with the bamCoverage command in Deeptoolsv3.5.6 (8) at default parameters.
+
+Differential Chromatin Accessibility analysis takes place in the RMarkdown file utilizing DiffBind3.16.0 (9). Before beginning, a sample sheet also needed to be created here; the columns should include a sample ID, condition, replicate, bam read file path, peak file path, and identified peak caller ("narrow"). Another column type was defined for subsetting this specific data, labeled "Cell", to differentiate between the cDC1 group and the cDC2 group. The steps in DiffBind include counting reads, normalizing, contrasting based on a condition, analyzing, and reporting the data. Normalization was done using TMM method, and analyze with the EdgeR method. Analyze also set to False for bGreylist, bBlacklist, and bReduceObjects. The report function was called at a threshold of p < 0.01. The resulting report was reorganized to have the gained sites on the top of the file, and the lost sites on the bottom for downstream visualization. Once it is annotated, it is then exported into a BED file which was used within the Nextflow pipeline again. The R file also created a scatter plot for correlating the Log2FoldChange of the differentially accessible regions with the Log2FoldChange of the RNA sequencing regions.
+
+The BED files exported from R containing the differentially accessible regions were analyzed for motifs in Homer v5.1(10), and then used to create profile plots using Deeptools plotHeatmap function with --refPointLabel set to "peak center". The last part of this pipeline deals with calculating Deeptools matrices to extract the TSS enrichment scores for each sample. These scores serve as a secondary quality check of the data acting alongside the FRiP ratios output in DiffBind.
+
+
+```{r}
+
+if (!require("BiocManager", quietly = TRUE))
+    install.packages("BiocManager")
+
+BiocManager::install("DiffBind")
+BiocManager::install("ChIPseeker")
+BiocManager::install("TxDb.Mmusculus.UCSC.mm10.knownGene")
+BiocManager::install("org.Mm.eg.db")
+install.packages("data.table")
+```
+
+```{r}
+library(data.table)
+library(DiffBind)
+library(ChIPseeker)
+library(TxDb.Mmusculus.UCSC.mm10.knownGene)
+library(org.Mm.eg.db)
+
+```
+
+```{r}
+#### define sample sheet
+
+peak_files <- c(
+  "/projectnb/bf528/students/ryleighj/final-project-template-ryljerome/results/macs_peaks/ATAC_cDC1_KO_1_peaks.narrowPeak",
+  "/projectnb/bf528/students/ryleighj/final-project-template-ryljerome/results/macs_peaks/ATAC_cDC1_KO_2_peaks.narrowPeak",
+  "/projectnb/bf528/students/ryleighj/final-project-template-ryljerome/results/macs_peaks/ATAC_cDC1_WT_1_peaks.narrowPeak",
+  "/projectnb/bf528/students/ryleighj/final-project-template-ryljerome/results/macs_peaks/ATAC_cDC1_WT_2_peaks.narrowPeak",
+  "/projectnb/bf528/students/ryleighj/final-project-template-ryljerome/results/macs_peaks/ATAC_cDC2_KO_1_peaks.narrowPeak",
+  "/projectnb/bf528/students/ryleighj/final-project-template-ryljerome/results/macs_peaks/ATAC_cDC2_KO_2_peaks.narrowPeak",
+  "/projectnb/bf528/students/ryleighj/final-project-template-ryljerome/results/macs_peaks/ATAC_cDC2_WT_1_peaks.narrowPeak",
+  "/projectnb/bf528/students/ryleighj/final-project-template-ryljerome/results/macs_peaks/ATAC_cDC2_WT_2_peaks.narrowPeak"
+  )
+
+bam_files <- c(
+  "/projectnb/bf528/students/ryleighj/final-project-template-ryljerome/results/filtered_bam/ATAC_cDC1_KO_1_blacklist_filtered.bam",
+  "/projectnb/bf528/students/ryleighj/final-project-template-ryljerome/results/filtered_bam/ATAC_cDC1_KO_2_blacklist_filtered.bam",
+  "/projectnb/bf528/students/ryleighj/final-project-template-ryljerome/results/filtered_bam/ATAC_cDC1_WT_1_blacklist_filtered.bam",
+  "/projectnb/bf528/students/ryleighj/final-project-template-ryljerome/results/filtered_bam/ATAC_cDC1_WT_2_blacklist_filtered.bam",
+  "/projectnb/bf528/students/ryleighj/final-project-template-ryljerome/results/filtered_bam/ATAC_cDC2_KO_1_blacklist_filtered.bam",
+  "/projectnb/bf528/students/ryleighj/final-project-template-ryljerome/results/filtered_bam/ATAC_cDC2_KO_2_blacklist_filtered.bam",
+  "/projectnb/bf528/students/ryleighj/final-project-template-ryljerome/results/filtered_bam/ATAC_cDC2_WT_1_blacklist_filtered.bam",
+  "/projectnb/bf528/students/ryleighj/final-project-template-ryljerome/results/filtered_bam/ATAC_cDC2_WT_2_blacklist_filtered.bam"
+  
+)
+
+sample_names <- c("cDC1_KO_1", "cDC1_KO_2",
+                  "cDC1_WT_1", "cDC1_WT_2",
+                  "cDC2_KO_1", "cDC2_KO_2",
+                  "cDC2_WT_1", "cDC2_WT_2")
+
+treatment <- c("KO", "KO",
+               "WT", "WT",
+               "KO", "KO",
+               "WT", "WT")
+
+cells <- c("cDC1", "cDC1",
+           "cDC1", "cDC1", 
+           "cDC2", "cDC2",
+           "cDC2", "cDC2")
+
+reps <- c(1, 2, 1, 2, 1, 2, 1, 2)
+
+#### create sample sheet in df
+
+sample_sheet <- data.frame(
+  SampleID = sample_names,       # Unique identifier for each sample
+  Cell = cells,
+  Condition = as.factor(treatment),         # Experimental condition/group
+  Replicate = reps,
+  bamReads = bam_files,          # Path to aligned reads (BAM)
+  Peaks = peak_files,            # Path to called peaks
+  PeakCaller = "narrow"         
+)
+
+write.csv(sample_sheet, "atac_seq_sample_sheet.csv", row.names = FALSE)
+sample_sheet[sample_sheet$Cell == 'cDC1', ]
+
+```
+
+```{r}
+# create DiffBind Analysis object
+cDC1 <- sample_sheet[sample_sheet$Cell == "cDC1", ]
+cDC2 <- sample_sheet[sample_sheet$Cell == "cDC2", ]
+
+atac_db_dc1 <- dba(sampleSheet = cDC1)
+
+atac_db_dc2 <- dba(sampleSheet = cDC2)
+```
+```{r}
+
+# count reads that fall within peaks in each sample -- creates consensus peakset
+
+atac_db_dc1 <- dba.count(atac_db_dc1, bUseSummarizeOverlaps = TRUE)
+
+atac_db_dc2 <- dba.count(atac_db_dc2, bUseSummarizeOverlaps = TRUE)
+
+```
+
+```{r}
+# normalize with TMM like the paper
+atac_db_dc1_norm <- dba.normalize(atac_db_dc1, normalize=DBA_NORM_TMM)
+
+atac_db_dc2_norm <- dba.normalize(atac_db_dc2, normalize=DBA_NORM_TMM)
+```
+
+
+```{r}
+## define contrasts by condition from sample sheet
+
+atac_db_dc1_con <- dba.contrast(atac_db_dc1_norm,
+                            contrast = c("Condition", "WT", "KO"),
+                            minMembers = 2)
+
+atac_db_dc2_con <- dba.contrast(atac_db_dc2_norm,
+                            contrast = c("Condition", "WT", "KO"),
+                            minMembers = 2)
+
+```
+
+
+```{r}
+# run the diff analysis using EdgeR instead of default deseq2
+# pval < 0.01
+
+
+atac_db_dc1_analyzed <- dba.analyze(atac_db_dc1_con, 
+                           method = DBA_EDGER,
+                           bGreylist = FALSE,
+                           bBlacklist = FALSE,
+                           bReduceObjects = FALSE)
+
+atac_db_dc2_analyzed <- dba.analyze(atac_db_dc2_con, 
+                           method = DBA_EDGER,
+                           bGreylist = FALSE,
+                           bBlacklist = FALSE,
+                           bReduceObjects = FALSE)
+
+```
+
+```{r}
+# get significant results
+diff_peaks_dc1 <- dba.report(atac_db_dc1_analyzed, method=DBA_EDGER, th = 0.01, bUsePval = TRUE,
+                             bCounts = TRUE)
+diff_peaks_dc2 <- dba.report(atac_db_dc2_analyzed, method=DBA_EDGER, th = 0.01, bUsePval = TRUE,
+                             bCounts = TRUE)
+
+gained_sites_dc1 <- diff_peaks_dc1[diff_peaks_dc1$Fold > 0, ]
+lost_sites_dc1   <- diff_peaks_dc1[diff_peaks_dc1$Fold < 0, ]
+combined_sites_dc1 <- c(gained_sites_dc1, lost_sites_dc1) # sorted report
+
+gained_sites_dc2 <- diff_peaks_dc2[diff_peaks_dc2$Fold > 0, ]
+lost_sites_dc2   <- diff_peaks_dc2[diff_peaks_dc2$Fold < 0, ]
+combined_sites_dc2 <- c(gained_sites_dc2, lost_sites_dc2)
+```
+
+### Results
+
+The MultiQC report shows a range od 19.6 to 28.5 million reads mapped across the 8 samples. Duplication rates were low and the GC content was as expected around 50%. The per base sequence content was flagged though the only issues occurred in the first bases, which is not unusual during sequencing. FastQC flagged 7 of the samples for adapter content (failed 1) and this was remedied with Trimmomatic to remove the Nextera transposase sequence adapter. The report shows good depth for the ATAC sequencing with high quality sequeneces.
+
+The amount of reads that were mapped to the reference genome ranged from around 85% to 90% of the total reads. This sets up downstream analysis well as it confirms the accuracy of the reference genome which would affect various aspects, like peak annotation and motif analysis. It also means the data is reliable and any interesting genes found within the data analysis are worth looking into.
+
+TSS Enrichment Score:
+
+Fraction of Reads in Peak: 
+As a secondary QC metric of the ATACseq data, the FRiP ratios were analyzed as seen below. For both the cDC1 and cDC2 cells, 18-22% of the reads fall within the peaks. This is a moderate amount and it is acceptable to move on with further analysis. The high depth of the reads would seem to point towards a higher FRiP, however, it is important to keep in mind that the cells used here were ematopoietic progenitors isolated from tissue. Given the biological context, there is a lot of genome organization occurring within these cells as they grow and develop into dendritic cells.
+```{r}
+atac_db_dc1_norm
+```
+
+```{r}
+atac_db_dc2_norm
+```
+
+Differentially Accessible Regions: The DiffBind analysis discovered 1,706 DARs in cDC1 cells and 776 DARs in cDC2 cells. This is slightly lower than what was found in the paper: 1,863 and 843, respectively. 
+
+Below are PCA plots showing how the differentially accessible regions compare to each other across samples. In cDC1 cells, it can be seen that the WT replicates were similar, but the KO seemed to have different effects on each of the replicates. This reveals there was a wide variation once the HDAC gene was knockedout in terms of genome organization, affecting which regions become accessible. In cDC2 cells, the WT replicates have a higher variance and the KO replicates are closer together compared to the cDC1 cells. It is possible here that the knockout did not have as much of an effect in these types of cells. However, DCs are naturally heterogenous, as the paper mentions, comprising of two subtypes (cDC2a and cDC2b), possibly explaining the variance between the WT replicates.
+
+```{r}
+dba.plotPCA(atac_db_dc1_analyzed, DBA_CONDITION, label=DBA_ID)
+```
+```{r}
+dba.plotPCA(atac_db_dc2_analyzed, DBA_CONDITION, label=DBA_ID)
+```
+
+
+```{r}
+diff_df_dc1 <- as.data.frame(diff_peaks_dc1)
+#fwrite(diff_df_dc1, "norm_differential_peaks_dc1.csv")
+
+diff_df_dc2 <- as.data.frame(diff_peaks_dc2)
+#fwrite(diff_df_dc2, "norm_differential_peaks_dc2.csv")
+
+```
+
+```{r}
+summary(mcols(diff_peaks_dc1)$`p-value`)
+summary(mcols(diff_peaks_dc2)$`p-value`)
+
+max(mcols(diff_peaks_dc1)$`p-value`)
+max(mcols(diff_peaks_dc2)$`p-value`)
+
+summary(mcols(diff_peaks_dc1)$FDR)
+summary(mcols(diff_peaks_dc2)$FDR)
+
+```
+
+
+```{r}
+# annotation -- use sorted so when bed file is made we know which is gain and which is loss for deeptools heatmap
+
+anno <- function(data) {
+diff_peaks_anno <- annotatePeak(data, 
+                                    TxDb = TxDb.Mmusculus.UCSC.mm10.knownGene,
+                                    annoDb = "org.Mm.eg.db",
+                                    tssRegion = c(-3000, 3000),
+                                    verbose = FALSE) }
+
+gain_diff_peaks_anno_dc1 <- anno(gained_sites_dc1)
+loss_diff_peaks_anno_dc1 <- anno(lost_sites_dc1)
+
+gain_diff_peaks_anno_dc2 <- anno(gained_sites_dc2)
+loss_diff_peaks_anno_dc2 <- anno(lost_sites_dc2)
+
+diff_peaks_anno_dc1 <- anno(diff_peaks_dc1)
+diff_peaks_anno_dc2 <- anno(diff_peaks_dc2)
+```
+
+Pie charts of the enrichment data post annotation are shown, providing an overview of the types of regions that are accessible within each sample. Careful observation shows the distribution of annotations are roughly equal between cDC1 and cDC2. The largest difference occurs in regions that are <= 1kb away from a promoter region with 27.61% of peaks occurring here in cDC1 and only 18.81% of peaks in cDC2 cells. This could reveal that HDAC1 knockout had a stronger impact on promoter accessibiliy in cDC1 cells leading to more open chromatin in the absence of HDAC1-mediated histone deacetylation. This is consistent with the higher rate of differentially accessible regions found in cDC1 cells.
+
+```{r}
+plotAnnoPie(diff_peaks_anno_dc1)
+```
+
+```{r}
+plotAnnoPie(diff_peaks_anno_dc2)
+
+```
+Pathway enrichment analysis was also ran on the list of genes found associated with the differentially accessible peaks using EnrichR. The pathways enriched vary greatly between cDC1 and cDC2 cells. In cDC1, the genes accessible appear to be more related to general cellular functions and maintenance as highlighted by the top result of signal transduction. There are muliple pathways related to the GTPase cycle as well, relating back to various cellular functions such as growth, movement, or cellular communication. The pathways in cDC2, however, appear to be more specific to what is expected of immune cells with references to Wnt gene pathways, TLR cascades, and Notch signaling. This reveals the variety of genes that become accessible when HDAC1 is knocked down in cDC1 cells, that are not typically accessed otherwise. Meanwhile, the genes accessible in cDC2 cells remain specific to the immune function these cells carry.
+
+![pathway enrichment cDC1](/projectnb/bf528/students/ryleighj/final-project-template-ryljerome/Reactome_Pathways_2024_bar_graph_cDC1.png)
+
+![pathway enrichment cDC2](/projectnb/bf528/students/ryleighj/final-project-template-ryljerome/Reactome_Pathways_2024_bar_graph_cDC2.png)
+
+
+Motif Analysis: 
+The top motifs found in both cDC1 and cDC2 cells include PU.1 and KLF1, which are both transcription factor binding sites for regulating blood cell development. There was also the RUNX family of TFs in cDC1 and cDC2, which are crucial for cell differntiation related to blood, the immune system, the nervous system, and bone development. JunB (cDC1) and FOSL2 (cDC2) also appear in the lists, playing similar roles in relation to cell differentiation and growth of immune cells.
+
+![Motifs cDC1](/projectnb/bf528/students/ryleighj/final-project-template-ryljerome/results/motifs_cDC1_diff_peaks/homerResults.html)
+
+![Motifs cDC2](/projectnb/bf528/students/ryleighj/final-project-template-ryljerome/results/motifs_cDC2_diff_peaks/homerResults.html)
+
+```{r}
+
+df <- function(diff_peaks_anno, file_name) {
+  library(data.table)
+  library(ChIPseeker)
+  peaks_gr <- as.GRanges(diff_peaks_anno) # convert to GRanges first
+
+  
+  bed_output <- data.frame(
+    Chr = as.character(seqnames(peaks_gr)),
+    Start = start(peaks_gr),
+    End = end(peaks_gr)
+  )
+  
+  write.table(bed_output, 
+            file = paste0(file_name, "_diff_peaks.bed"), 
+            sep = "\t", 
+            quote = FALSE, 
+            row.names = FALSE, 
+            col.names = FALSE)
+  
+}
+
+annotated_df_dc1 <- df(diff_peaks_anno_dc1, "all_dc1")
+annotated_df_dc2 <- df(diff_peaks_anno_dc2, 'all_dc2')
+
+gain_diff_peaks_anno_dc1 <- df(gain_diff_peaks_anno_dc1, 'gain_dc1')
+loss_diff_peaks_anno_dc1 <- df(loss_diff_peaks_anno_dc1, 'lost_dc1')
+
+gain_diff_peaks_anno_dc2 <- df(gain_diff_peaks_anno_dc2, 'gain_dc2')
+loss_diff_peaks_anno_dc2 <- df(loss_diff_peaks_anno_dc2, 'lost_dc2')
+
+
+
+
+
+```
+
+```{r}
+# need to do motif analysis -- can use homer but need bed file
+library(rtracklayer)
+
+
+peaks_gr_dc1 <- as.GRanges(diff_peaks_anno_dc1) # convert to GRanges first
+peaks_gr_dc2 <- as.GRanges(diff_peaks_anno_dc2)
+
+bed_output_dc1 <- data.frame(
+  Chr = as.character(seqnames(peaks_gr_dc1)),
+  Start = start(peaks_gr_dc1),
+  End = end(peaks_gr_dc1)
+)
+
+bed_output_dc2 <- data.frame(
+  Chr = as.character(seqnames(peaks_gr_dc2)),
+  Start = start(peaks_gr_dc2),
+  End = end(peaks_gr_dc2)
+)
+
+write.table(bed_output_dc1, 
+            file = "cDC1_diff_peaks.bed", 
+            sep = "\t", 
+            quote = FALSE, 
+            row.names = FALSE, 
+            col.names = FALSE)
+write.table(bed_output_dc2, 
+            file = "cDC2_diff_peaks.bed", 
+            sep = "\t", 
+            quote = FALSE, 
+            row.names = FALSE, 
+            col.names = FALSE)
+```
+
+
+```{r}
+# link log2fc for differentially expressed peaks and the log2fc from the RNA seq data
+# use common column to link the data -- SYMBOL in the peaks and gene_id in the RNA files
+
+annotated_df_dc1 <- read.csv("differential_peaks_annotated_dc1.csv")
+annotated_df_dc2 <- read.csv("differential_peaks_annotated_dc2.csv")
+
+fc_peaks_dc1 <- annotated_df_dc1[, c("Fold", "SYMBOL")]
+fc_peaks_dc2 <- annotated_df_dc2[, c("Fold", "SYMBOL")]
+
+rna_dc1 <- read.delim("full_files/GSE266583_cDC1_Norm_counts.tsv")
+rna_dc2 <- read.delim("full_files/GSE266583_cDC2_Norm_counts.tsv")
+
+```
+
+
+```{r}
+# calculate the log2foldchange and add as new column
+
+colnames(rna_dc1) <- c("SYMBOL","ko3", "wt1", "wt2", "wt3", "ko1", "ko2")  # rename column names
+colnames(rna_dc2) <- c("SYMBOL","ko3", "wt1", "wt2", "wt3", "ko1", "ko2")
+
+rna_dc1$mean_WT <- rowMeans(rna_dc1[, c("wt1", "wt2")])
+rna_dc1$mean_KO <- rowMeans(rna_dc1[, c("ko1", "ko2")])
+rna_dc1$RNAFold <- log2(rna_dc1$mean_KO/rna_dc1$mean_WT)
+rna_dc1 <- rna_dc1[, !is.na(names(rna_dc1)) & names(rna_dc1) != ""]
+
+```
+
+```{r}
+
+rna_dc2$mean_WT <- rowMeans(rna_dc2[, c("wt1", "wt2")])
+rna_dc2$mean_KO <- rowMeans(rna_dc2[, c("ko1", "ko2")])
+rna_dc2$RNAFold <- log2(rna_dc2$mean_KO/rna_dc2$mean_WT)
+rna_dc2 <- rna_dc2[, !is.na(names(rna_dc2)) & names(rna_dc2) != ""]
+
+```
+
+
+
+```{r}
+# join the peaks log2fc data with the rna log2fc data where there are commonalities
+dc1_merged <- merge(rna_dc1, fc_peaks_dc1, by = "SYMBOL") %>% filter(abs(RNAFold) > 0.2 & abs(Fold) > 0.2)
+dc2_merged <- merge(rna_dc2, fc_peaks_dc2, by = "SYMBOL") %>% filter(abs(RNAFold) > 0.2 & abs(Fold) > 0.2)
+
+```
+
+```{r}
+# plotting
+# gene names in dc2 Nectin2, Csf3r, Celf4, and, importantly, the PU.1-related transcription factor Spib
+
+library(ggplot2)
+library(dplyr)
+library(ggrepel)
+
+plot_rna_atac_scatter <- function(merged_data,
+                                   cell_type = "cDC1",
+                                   fc_threshold = 0.05,
+                                   genes = c("Cd8a", "Maged1", "Ccr2", "Nectin2",
+                                            "Csf3r", "Celf4", "Spib")) {
+  
+  merged_data <- merged_data %>%
+    mutate(
+      category = case_when(
+        Fold > fc_threshold & RNAFold > fc_threshold ~ "Both Up",
+        Fold < -fc_threshold & RNAFold < -fc_threshold ~ "Both Down",
+        TRUE ~ "Not Significant"
+      )
+    )
+  
+  p <- ggplot(merged_data, aes(x = RNAFold, y = Fold, color = category)) +
+    geom_point(alpha = 1, size = 2) +
+    scale_color_manual(values = c("Both Up" = "#D32F2F",
+                                   "Both Down" = "#1976D2",
+                                   "Not Significant" = "gray70")) +
+    geom_hline(yintercept = 0, linetype = "solid", color = "black", linewidth = 0.5) +
+    geom_vline(xintercept = 0, linetype = "solid", color = "black", linewidth = 0.5) +
+    labs(
+      title = cell_type,
+      x = "log2FoldChange RNA",
+      y = "log2FoldChange ATAC"
+    ) +
+    theme_classic() + 
+    xlim(-2, 2.6) + 
+    ylim(-4, 4)
+  
+  genes_to_label <- merged_data %>%
+    filter(SYMBOL %in% genes)
+  
+  p <- p + geom_text_repel(
+    data = genes_to_label,
+    aes(RNAFold, Fold, label = SYMBOL),
+    size = 5,
+    max.overlaps = Inf,
+    segment.color = "black",
+    color="black",
+    force = 30,
+    force_pull = 8,
+    min.segment.length = 0)
+  
+  return(p)
+}
+```
+
+Figure Reproductions:
+
+Figures 6A-F were reproduced from the paper. Fig 6A and B show heatmaps of the DAR profiles separated by cell type, and show both replicates of the 2 condtions. The succesful feature of this plot was the clear differences seen between the WT and KO conditions in both cell types. The issue is the data appears to be the opposite result from the paper; in the gain section, the WT heatmap is more intense and in the loss section KO heatmap is more intense. Gain/loss is used with respect to the KO condition compared to the WT, making this result confusing, despite careful labeling and contrasting conditions in DiffBind and Deeptools, and proper ordering of input files. 
+
+6A
+![heatmap cDC1](/projectnb/bf528/students/ryleighj/final-project-template-ryljerome/results/heatmaps/cDC1_heatmap.pdf)
+
+6B
+![heatmap cDC2](/projectnb/bf528/students/ryleighj/final-project-template-ryljerome/results/heatmaps/cDC12_heatmap.pdf)
+
+Fig 6C and 6E show the correlation between the log2FC of the ATACseq data and the log2FC of RNAseq data. A successful component of this graph is the prescence of the genes the paper emphasized: Celf4, Cd8a, Nectin2, Spib, Csf3r, and Maged1. Only one of these genes, however, were identified to be upregulated in both conditions as the paper had identified (Celf4 in cDC1). The two genes the authors zoomed in on in 6D and 6F, Maged1 and SpiB, were both found to be downregulated in accessible peaks, but upregulated in the RNAseq data. Based on these plots, these genes are not significant, marking an inconsistency with the paper's results.
+
+Figure 6D and F carry the same message about Maged1 and SpiB as figures 6C and E. Here, the genome tracks are visualized using the bigWig files. Maged1 is shown to have stronger and more consistent peaks throughout the gene in the KO condition of cDC1, but in cDC2 the conditions show minimal difference in peaks. For SpiB, the KO condition in cDC2 has a stronger signal compared to the WT, but the cDC1 conditions are more similar this time. The paper highlights prominent peaks that occur in the genes compared to the rest of the tracks, but here, there are no peaks that stand out.
+
+6C
+
+```{r}
+plot_rna_atac_scatter(dc1_merged)
+ggsave("dc1_foldchanges.png")
+
+```
+6D
+
+![genome track of Maged1 gene in cDC1 and cDC2](/projectnb/bf528/students/ryleighj/final-project-template-ryljerome/results/heatmaps/cDC12_heatmap.pdf)
+
+6E
+
+```{r}
+plot_rna_atac_scatter(dc2_merged, cell_type = "cDC2")
+ggsave("dc2_foldchanges.png")
+```
+6F
+
+![genome track of SpiB gene in cDC1 and cDC2](/projectnb/bf528/students/ryleighj/final-project-template-ryljerome/results/heatmaps/cDC12_heatmap.pdf)
